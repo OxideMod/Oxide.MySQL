@@ -1,17 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
-  <PropertyGroup>
-    <ShouldILRepack>false</ShouldILRepack>
-    <ShouldILRepack Condition="'$(TargetFramework)' == 'net48' Or '$(TargetFramework)' == 'netstandard2.0' Or '$(TargetFramework)' == 'netstandard2.1'">true</ShouldILRepack>
-  </PropertyGroup>
-  <Target Name="ILRepack" AfterTargets="Build" Condition="'$(ShouldILRepack)' == 'true'">
+  <Target Name="ILRepack" AfterTargets="CoreBuild">
     <Message Text="[ILRepack] Starting merge for $(TargetFramework)..." Importance="high" />
     <PropertyGroup>
       <PrimaryAssembly>$(OutputPath)$(TargetName)$(TargetExt)</PrimaryAssembly>
       <MergedOutputPath>$(OutputPath)merged\$(TargetName)$(TargetExt)</MergedOutputPath>
       <InternalizeExcludeFile>$(MSBuildThisFileDirectory)ILRepack.Exclude.txt</InternalizeExcludeFile>
-      <ILRepackExe>$(NuGetPackageRoot)ilrepack\2.0.18\tools\ILRepack.exe</ILRepackExe>
-      <ILRepackExe Condition="!Exists('$(ILRepackExe)')">$(USERPROFILE)\.nuget\packages\ilrepack\2.0.18\tools\ILRepack.exe</ILRepackExe>
+      <ILRepackExe>$(PkgILRepack)\tools\ILRepack.exe</ILRepackExe>
+    </PropertyGroup>
+    <PropertyGroup Condition="'$(TargetFramework)' == 'net11.0'">
+      <!-- NuGet prunes framework-provided packages (Microsoft.Extensions.Logging.Abstractions), so ILRepack needs the runtime directory to resolve them -->
+      <ILRepackRuntimeLib>/lib:&quot;$(NetCoreTargetingPackRoot)\..\shared\Microsoft.NETCore.App\$(BundledNETCoreAppPackageVersion)&quot;</ILRepackRuntimeLib>
     </PropertyGroup>
     <ItemGroup>
       <DependencyToMerge Include="MySqlConnector" />
@@ -28,7 +27,7 @@
       <MergeAssemblies Include="$(OutputPath)%(DependencyToMerge.Identity).dll" Condition="Exists('$(OutputPath)%(DependencyToMerge.Identity).dll')" />
     </ItemGroup>
     <PropertyGroup>
-      <ILRepackArgs>/parallel /internalize:$(InternalizeExcludeFile) /copyattrs /allowMultiple /allowDup /union /target:library /out:$(MergedOutputPath) /lib:$(OutputPath) @(MergeAssemblies, ' ')</ILRepackArgs>
+      <ILRepackArgs>/parallel /internalize:$(InternalizeExcludeFile) /copyattrs /allowMultiple /allowDup /union /target:library /out:$(MergedOutputPath) /lib:$(OutputPath) $(ILRepackRuntimeLib) @(MergeAssemblies, ' ')</ILRepackArgs>
     </PropertyGroup>
     <MakeDir Directories="$(OutputPath)merged" />
     <Exec Command="&quot;$(ILRepackExe)&quot; $(ILRepackArgs)" WorkingDirectory="$(ProjectDir)" />
