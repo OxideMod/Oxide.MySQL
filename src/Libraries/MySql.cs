@@ -181,6 +181,7 @@ namespace Oxide.Core.MySql.Libraries
             while (_running || _queue.Count > 0)
             {
                 MySqlQuery query = null;
+                List<Connection> idle = null;
                 lock (_syncroot)
                 {
                     if (_queue.Count > 0)
@@ -193,12 +194,36 @@ namespace Oxide.Core.MySql.Libraries
                         {
                             if (connection != null && !connection.ConnectionPersistent)
                             {
-                                CloseDb(connection);
+                                if (idle == null)
+                                {
+                                    idle = new List<Connection>();
+                                }
+
+                                Forget(connection);
+                                idle.Add(connection);
                             }
                         }
 
                         _runningConnections.Clear();
                     }
+                }
+
+                if (idle != null)
+                {
+                    foreach (Connection connection in idle)
+                    {
+                        connection.Con?.Close();
+                    }
+
+                    Interface.Oxide.NextTick(() =>
+                    {
+                        foreach (Connection connection in idle)
+                        {
+                            Plugin plugin = connection.Plugin;
+                            connection.Plugin = null;
+                            Unhook(plugin);
+                        }
+                    });
                 }
 
                 if (query != null)
@@ -227,30 +252,33 @@ namespace Oxide.Core.MySql.Libraries
 
         public Connection OpenDb(string conStr, Plugin plugin, bool persistent = false)
         {
-            Dictionary<string, Connection> connections;
-            if (!_connections.TryGetValue(plugin?.Name ?? "null", out connections))
-            {
-                _connections[plugin?.Name ?? "null"] = connections = new Dictionary<string, Connection>();
-            }
-
             Connection connection;
-            if (connections.TryGetValue(conStr, out connection))
+            lock (_syncroot)
             {
-                Interface.Oxide.LogWarning("There is already an open connection, using existing connection instead...");
-            }
-            else
-            {
-                connection = new Connection(conStr, persistent)
+                Dictionary<string, Connection> connections;
+                if (!_connections.TryGetValue(plugin?.Name ?? "null", out connections))
                 {
-                    Plugin = plugin,
-                    Con = new MySqlConnection(conStr)
-                };
-                connections[conStr] = connection;
+                    _connections[plugin?.Name ?? "null"] = connections = new Dictionary<string, Connection>();
+                }
+
+                if (connections.TryGetValue(conStr, out connection))
+                {
+                    Interface.Oxide.LogWarning("There is already an open connection, using existing connection instead...");
+                }
+                else
+                {
+                    connection = new Connection(conStr, persistent)
+                    {
+                        Plugin = plugin,
+                        Con = new MySqlConnection(conStr)
+                    };
+                    connections[conStr] = connection;
+                }
             }
 
-            if (plugin != null && !_pluginRemovedFromManager.ContainsKey(plugin))
+            if (plugin != null)
             {
-                _pluginRemovedFromManager[plugin] = plugin.OnRemovedFromManager.Add(OnRemovedFromManager);
+                Hook(plugin);
             }
 
             return connection;
@@ -258,34 +286,41 @@ namespace Oxide.Core.MySql.Libraries
 
         private void OnRemovedFromManager(Plugin sender, PluginManager manager)
         {
-            Dictionary<string, Connection> connections;
-            if (_connections.TryGetValue(sender.Name, out connections))
+            lock (_syncroot)
             {
-                foreach (var connection in connections)
+                Dictionary<string, Connection> connections;
+                if (_connections.TryGetValue(sender.Name, out connections))
                 {
-                    if (connection.Value.Plugin != sender)
+                    foreach (var connection in connections)
                     {
-                        continue;
+                        if (connection.Value.Plugin != sender)
+                        {
+                            continue;
+                        }
+
+                        if (connection.Value.Con?.State != ConnectionState.Closed)
+                        {
+                            Interface.Oxide.LogWarning("Unclosed MySQL connection from plugin '{0}', closing...", sender.Name);
+                        }
+
+                        connection.Value.Con?.Close();
+                        connection.Value.Plugin = null;
                     }
 
-                    if (connection.Value.Con?.State != ConnectionState.Closed)
-                    {
-                        Interface.Oxide.LogWarning("Unclosed MySQL connection from plugin '{0}', closing...", sender.Name);
-                    }
-
-                    connection.Value.Con?.Close();
-                    connection.Value.Plugin = null;
+                    _connections.Remove(sender.Name);
                 }
-
-                _connections.Remove(sender.Name);
             }
 
             Event.Callback<Plugin, PluginManager> event_callback;
-            if (_pluginRemovedFromManager.TryGetValue(sender, out event_callback))
+            lock (_syncroot)
             {
-                event_callback.Remove();
-                _pluginRemovedFromManager.Remove(sender);
+                if (_pluginRemovedFromManager.TryGetValue(sender, out event_callback))
+                {
+                    _pluginRemovedFromManager.Remove(sender);
+                }
             }
+
+            event_callback?.Remove();
         }
 
         [LibraryFunction("CloseDb")]
@@ -296,27 +331,76 @@ namespace Oxide.Core.MySql.Libraries
                 return;
             }
 
+            lock (_syncroot)
+            {
+                Forget(db);
+            }
+
+            Unhook(db.Plugin);
+            db.Con?.Close();
+            db.Plugin = null;
+        }
+
+        private void Forget(Connection db)
+        {
+            string name = db.Plugin?.Name ?? "null";
             Dictionary<string, Connection> connections;
-            if (_connections.TryGetValue(db.Plugin?.Name ?? "null", out connections))
+            Connection current;
+            if (_connections.TryGetValue(name, out connections) &&
+                connections.TryGetValue(db.ConnectionString, out current) && current == db)
             {
                 connections.Remove(db.ConnectionString);
                 if (connections.Count == 0)
                 {
-                    _connections.Remove(db.Plugin?.Name ?? "null");
-                    if (db.Plugin != null)
-                    {
-                        Event.Callback<Plugin, PluginManager> event_callback;
-                        if (_pluginRemovedFromManager.TryGetValue(db.Plugin, out event_callback))
-                        {
-                            event_callback.Remove();
-                            _pluginRemovedFromManager.Remove(db.Plugin);
-                        }
-                    }
+                    _connections.Remove(name);
+                }
+            }
+        }
+
+        private void Unhook(Plugin plugin)
+        {
+            if (plugin == null)
+            {
+                return;
+            }
+
+            Event.Callback<Plugin, PluginManager> event_callback = null;
+            lock (_syncroot)
+            {
+                if (!_connections.ContainsKey(plugin.Name) && _pluginRemovedFromManager.TryGetValue(plugin, out event_callback))
+                {
+                    _pluginRemovedFromManager.Remove(plugin);
+                }
+                else
+                {
+                    event_callback = null;
                 }
             }
 
-            db.Con?.Close();
-            db.Plugin = null;
+            event_callback?.Remove();
+        }
+
+        private void Hook(Plugin plugin)
+        {
+            lock (_syncroot)
+            {
+                if (_pluginRemovedFromManager.ContainsKey(plugin))
+                {
+                    return;
+                }
+            }
+
+            Event.Callback<Plugin, PluginManager> event_callback = plugin.OnRemovedFromManager.Add(OnRemovedFromManager);
+            lock (_syncroot)
+            {
+                if (!_pluginRemovedFromManager.ContainsKey(plugin))
+                {
+                    _pluginRemovedFromManager[plugin] = event_callback;
+                    return;
+                }
+            }
+
+            event_callback.Remove();
         }
 
         [LibraryFunction("NewSql")]
